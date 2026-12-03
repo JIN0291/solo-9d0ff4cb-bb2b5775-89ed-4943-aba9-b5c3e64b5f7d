@@ -6,9 +6,11 @@ Design constraints required by the delivery-report API:
   waits for a connection to be returned; waiters are served FIFO.
 * A new-version request can take the idle connection while an old-version
   request is still running on the other one.
-* Each connection keeps **at most one** prepared statement. Repeated queries
-  of the same caliber on the same connection reuse it; switching caliber on a
-  busy-with-another-statement connection deallocates the old statement first.
+* Each physical connection prepares the report statement **at most once**
+  (stable name ``report_daily``); switching caliber/version only changes the
+  metric argument of ``EXECUTE`` and reuses the same prepared statement.
+  Only when a physical connection is replaced (error recovery) does the new
+  backend prepare the statement again.
 * If a query raises, the error propagates to the caller and the connection
   slot is recovered (the broken connection is replaced) so later queries work.
 """
@@ -32,30 +34,23 @@ class PooledConnection:
         self.conn = conn
         self.conn_no = conn_no              # stable logical id (1 or 2)
         self.backend_pid: Optional[int] = None
-        self.prepared_caliber: Optional[int] = None  # caliber version prepared
-        self.executions = 0                 # EXECUTE count on this connection
-        self.prepares = 0                   # PREPARE count on this connection
+        # Stable name of the single report statement prepared on THIS physical
+        # connection, or None before the first PREPARE. It is independent of
+        # caliber version/metric because one statement serves all calibers.
+        self.report_statement: Optional[str] = None
+        self.executions = 0                 # report EXECUTE count on this conn
+        self.prepares = 0                   # report PREPARE count on this conn
 
     async def refresh_pid(self) -> None:
         cur = await self.conn.execute("SELECT pg_backend_pid()")
         row = await cur.fetchone()
         self.backend_pid = row[0]
 
-    async def deallocate_all(self) -> None:
-        if self.prepared_caliber is not None:
-            await self.conn.execute("DEALLOCATE ALL")
-            logger.info(
-                "conn#%s deallocated statement for caliber v%s",
-                self.conn_no,
-                self.prepared_caliber,
-            )
-            self.prepared_caliber = None
-
     def snapshot(self) -> dict:
         return {
             "conn_no": self.conn_no,
             "backend_pid": self.backend_pid,
-            "prepared_caliber": self.prepared_caliber,
+            "report_statement": self.report_statement,
             "prepares": self.prepares,
             "executions": self.executions,
         }
@@ -106,6 +101,16 @@ class TwoConnectionPool:
         # ONLY prepared statement on a physical connection is the report one
         # managed by this service (one-statement-per-connection requirement).
         raw.prepare_threshold = None
+        # The report statement is parameterized by (site_code, metric) and the
+        # sample is heavily skewed (a 10k-row hub station vs 2-row small
+        # stations), plus the two metrics need different aggregate shapes.
+        # Force a custom plan per EXECUTE so the planner folds the literal
+        # metric/site values: a small-site piece count keeps the index-only
+        # plan on idx_waybills_site (weight column never referenced) instead
+        # of the cached generic plan that must also serve the weight branch.
+        # This changes plan caching only; the PREPARE still happens once per
+        # physical connection and the same statement name is reused.
+        await raw.execute("SET plan_cache_mode = force_custom_plan")
         pc = PooledConnection(raw, conn_no)
         await pc.refresh_pid()
         logger.info("opened pool connection conn#%s backend_pid=%s", conn_no, pc.backend_pid)

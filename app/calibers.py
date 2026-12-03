@@ -1,10 +1,46 @@
-"""Report caliber (口径) definitions.
+"""Report caliber (口径) definitions and the single per-connection statement.
 
 A caliber snapshot is taken *before* a connection is acquired, so a query
 keeps executing under the caliber that was current at admission time even if
 a new caliber is published while the query is queued.
+
+Prepared-statement strategy (see ``app/service.py``):
+
+* Every physical PostgreSQL connection prepares the report statement
+  **exactly once**, under the stable name :data:`REPORT_STATEMENT_NAME`.
+* The statement takes two text parameters: ``$1`` = site code and
+  ``$2`` = metric. Switching caliber or publishing a new version only changes
+  the ``$2`` value passed at ``EXECUTE`` time — the same prepared statement is
+  reused on that physical connection. Only a brand-new physical connection
+  (pool open / slot recovery) prepares it again.
+* SQL-level ``EXECUTE name ('site', 'metric')`` supplies the arguments as
+  literals; PostgreSQL plans each execution with those values folded in, so a
+  piece-count execution plans/runs only ``count(*)`` (an index-only scan on
+  the original ``idx_waybills_site`` index for small sites — the weight column
+  is never referenced), while a weight execution plans/runs only
+  ``coalesce(sum(weight_kg), 0)``.
 """
 from dataclasses import dataclass
+
+
+# Stable server-side prepared-statement name. It deliberately carries no
+# caliber version: one statement serves every caliber version on a connection.
+REPORT_STATEMENT_NAME = "report_daily"
+
+# The one and only report statement prepared on each physical connection.
+# Parameter order: ($1 site_code, $2 metric). The metric branches are folded
+# by the planner for each EXECUTE (arguments are literals in the SQL-level
+# EXECUTE), so only the selected metric's aggregate is ever planned/executed.
+REPORT_PREPARE_SQL = f"""
+PREPARE {REPORT_STATEMENT_NAME} (text, text) AS
+SELECT CASE $2
+           WHEN 'piece_count' THEN count(*)::numeric
+           WHEN 'total_weight_kg' THEN coalesce(sum(weight_kg), 0)::numeric
+           ELSE NULL::numeric
+       END AS report_value
+FROM waybills
+WHERE site_code = $1
+""".strip()
 
 
 @dataclass(frozen=True)
@@ -12,26 +48,6 @@ class Caliber:
     version: int
     metric: str
     label: str
-
-    @property
-    def statement_name(self) -> str:
-        # One prepared statement name per caliber; each connection keeps at
-        # most one of them prepared at any time.
-        return f"report_stmt_v{self.version}"
-
-    @property
-    def prepare_sql(self) -> str:
-        if self.metric == "piece_count":
-            aggregate = "count(*)"
-        elif self.metric == "total_weight_kg":
-            aggregate = "coalesce(sum(weight_kg), 0)"
-        else:  # pragma: no cover - guarded by CHECK constraint in DB
-            raise ValueError(f"unknown metric: {self.metric}")
-        return (
-            f"PREPARE {self.statement_name} (text) AS "
-            f"SELECT {aggregate} AS report_value "
-            "FROM waybills WHERE site_code = $1"
-        )
 
 
 # The next metric to use when a new caliber is published.

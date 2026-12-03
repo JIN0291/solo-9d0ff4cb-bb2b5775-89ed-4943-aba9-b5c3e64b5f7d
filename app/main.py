@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 from .calibers import Caliber, next_caliber
 from .db import init_db
 from .pool import TwoConnectionPool
-from .service import run_report
+from .service import explain_report, run_report
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("report.api")
@@ -77,8 +77,12 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="配送日报报表 API",
-    description="按站点查询配送日报；口径可从按件数切换为按重量。连接池固定 2 条连接。",
-    version="1.0.0",
+    description=(
+        "按站点查询配送日报；口径可从按件数切换为按重量。连接池固定 2 条连接。"
+        "每条物理 PostgreSQL 连接只 PREPARE 一次稳定语句 report_daily(text,text)，"
+        "切换口径/版本后继续复用，换物理连接才重新准备；受理时锁定口径。"
+    ),
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -186,11 +190,18 @@ async def daily_report(
 
 
 @app.get("/waybills")
-async def list_waybills():
+async def list_waybills(site_code: Optional[str] = Query(None, description="可选：只返回该站点的运单")):
     admin = state["admin"]
-    cur = await admin.execute(
-        "SELECT waybill_no, site_code, weight_kg FROM waybills ORDER BY id"
-    )
+    if site_code is None:
+        cur = await admin.execute(
+            "SELECT waybill_no, site_code, weight_kg FROM waybills ORDER BY id"
+        )
+    else:
+        cur = await admin.execute(
+            "SELECT waybill_no, site_code, weight_kg FROM waybills "
+            "WHERE site_code = %s ORDER BY id",
+            (site_code,),
+        )
     rows = await cur.fetchall()
     return [
         {"waybill_no": r[0], "site_code": r[1], "weight_kg": str(r[2])} for r in rows
@@ -199,9 +210,33 @@ async def list_waybills():
 
 @app.get("/debug/pool")
 async def pool_status():
-    """Inspect pool slots and the (single) prepared statement per connection.
+    """Inspect pool slots and the single prepared statement per connection.
 
     Server-side statement names come straight from pg_prepared_statements,
-    proving each physical connection holds at most one prepared statement.
+    proving each physical connection holds exactly one report statement
+    (stable name ``report_daily``) across caliber/version switches.
     """
     return await state["pool"].astatus()
+
+
+@app.get("/debug/explain")
+async def debug_explain(
+    site_code: str = Query(..., description="站点编码，如 SML / BIG / SHA"),
+    metric: str = Query(..., pattern="^(piece_count|total_weight_kg)$",
+                        description="指标口径：piece_count 或 total_weight_kg"),
+    analyze: bool = Query(True, description="是否实际执行并输出 ANALYZE 计时/BUFFERS"),
+):
+    """Return the real EXPLAIN plan of the pooled connection's prepared report.
+
+    Runs ``EXPLAIN (VERBOSE, ANALYZE, BUFFERS) EXECUTE report_daily(...)`` on
+    a pooled physical connection, using the same one prepared statement the
+    report endpoint reuses. Useful to verify that a small-station piece count
+    uses only ``idx_waybills_site`` (Index Only Scan).
+    """
+    try:
+        return await explain_report(
+            state["pool"], site_code, metric, analyze=analyze, buffers=True
+        )
+    except Exception as exc:  # surface plan/execution errors as 500 with detail
+        logger.exception("debug explain failed: %s", exc)
+        raise HTTPException(status_code=500, detail=f"explain error: {exc}")
